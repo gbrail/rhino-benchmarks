@@ -28,7 +28,7 @@ git_override(
 git_override(
      module_name = "rhino",
     remote = "https://github.com/mozilla/rhino.git",
-    commit = "2499a6c60cd76a64e54c564067a8b0a8af578019",
+    commit = "8fd3b4834d714fe99880efa2e8cbb3864949deac",
 )
 
 maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")
