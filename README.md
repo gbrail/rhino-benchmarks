@@ -3,24 +3,79 @@
 This repository contains a set of benchmarks for Rhino. The benchmarks themselves
 come from the [WebKit](https://github.com/WebKit/JetStream) benchmark suite, with a wrapper to run them and account for the variability of everything on the JVM.
 
-## Running
+## Building and running
 
-To run the benchmarks using the version of Rhino specified in build.gradle:
+Bazel is the build system (Bazelisk is the recommended launcher). Build, then run
+the binary directly — not via `bazel run`, which keeps Bazel from touching the
+runfiles tree while the measuring JVM is live:
 
-    ./run.sh
+    bazel build //:benchmarks //:compare
+    bazel-bin/benchmarks                  # run the full suite
+    bazel-bin/benchmarks -l               # list benchmark names
+    bazel-bin/benchmarks -1 octane-box2d  # run a single benchmark
 
-To write output to a specific JSON file:
+(`./run.sh` is a thin wrapper that builds then runs with the same flags.)
 
-    ./run.sh results.json
+Write results to JSON (schema v2):
 
-To compare the results of two benchmark runs:
+    bazel-bin/benchmarks -j results.json --name myrun
 
-    ./compare.sh results1.json results2.json
+Measurement **profiles** preset warmup / window / min-iters / rounds; explicit
+flags always override the profile:
 
-To run using a different Rhino JAR, either edit build.gradle, or use 
-run-other.sh:
+    bazel-bin/benchmarks --profile quick     # default: -w 15 -t 5 --min-iters 10 --rounds 1
+    bazel-bin/benchmarks --profile steady    # slow / compile-bound: -w 60 -t 60 --min-iters 30
+    bazel-bin/benchmarks --profile protocol  # merge-gate: --rounds 3 -w 30 -t 20 --min-iters 20
 
-    ./run-other.sh some-rhino-jar.jar
+Run `bazel-bin/benchmarks --help` for every option (`--rounds`, `--min-iters`,
+`--max-window-mult`, `--revision`, `--canary-only`, …) and
+`bazel-bin/compare --help` for the compare tool.
+
+## Comparing results
+
+    bazel-bin/compare baseline.json candidate.json
+    # or: ./compare.sh baseline.json candidate.json
+
+The first file is the baseline; the rest are candidate visits. Compare pairs
+results by benchmark name and round, reports per-round paired deltas with a
+sign-agreement test, the median-of-medians delta per benchmark, and a suite-level
+geomean. It flags `REGRESSION` / `IMPROVEMENT` / `NOISY` / `UNSTEADY` /
+`REJECTED` / `MISMATCH`, and exits nonzero if any benchmark regresses by
+`--fail-pct` (default 4) or more, so it can gate a merge. `--json out.json`
+writes the full analysis; stdout is a compact table. See **AGENTS.md** for the
+recommended measurement methodology.
+
+## Output format (schema v2)
+
+Each JSON document is self-describing:
+
+* `schemaVersion` — `2`.
+* `meta` — timestamp, the JVM command line (including `-XX` flags), OS/CPU model
+  and load averages, the Rhino jar fingerprint (`jarPath`, size, mtime, version,
+  and your `--revision`), and a machine-health `canary` drift ratio.
+* `results[]` — per-benchmark aggregates (`average`, `median`, `p90`, `p95`,
+  `max`, `score`), the `round` index, the raw per-iteration `timesNs`, and a
+  `quality` block (warmup stats, final CV, trend ratio, acceptance, GC).
+
+Older v1 result files (no `schemaVersion`/`meta`) still read; compare handles
+both. AGENTS.md documents the full schema.
+
+## Benchmarking different Rhino states
+
+The checked-in `MODULE.bazel` pulls Rhino from GitHub (a pinned mozilla/rhino
+commit). To run against another checkout, branch, or commit without editing it:
+
+    bazel build --override_module=rhino=/path/to/rhino-checkout //:benchmarks //:compare
+
+Git worktrees of specific commits work well. Every run records `meta.rhino` and
+your `--revision`, so you can confirm which Rhino produced a result from the
+output instead of disassembling the runfiles jar.
+
+## Legacy (gradle)
+
+`run-other.sh`, `build.gradle`, and `settings.gradle` are a legacy gradle path
+for running against an arbitrary Rhino JAR. Bazel is the primary build system;
+the gradle files remain functional but are deprecated.
 
 ## Updating Benchmarks
 
@@ -40,11 +95,10 @@ The benchmarks selected give fairly reproducable results and work with Rhino
 
 ## Benchmark Requirements
 
-Consistent with the JetStream benchmark, all the benchmarks must have the 
+Consistent with the JetStream benchmark, all the benchmarks must have the
 following:
 
 * A constructor named Benchmark
 * The constructor must have a function on the prototype called runIteration
 * runIteration may simply run the benchmark and return
 * Alternately, runIteration may return a Promise. In this case, the framework will wait for it to be resolved before considering the benchmark complete.
-

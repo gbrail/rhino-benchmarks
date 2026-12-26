@@ -50,6 +50,7 @@ java_library(
         ":preprocessed_benchmarks",
     ],
     deps = [
+        "@maven//:com_fasterxml_jackson_core_jackson_annotations",
         "@maven//:com_fasterxml_jackson_core_jackson_databind",
         "@maven//:info_picocli_picocli",
         "@rhino//rhino",
@@ -94,6 +95,94 @@ junit5_test(
         ":rhino-benchmarks",
         "@maven//:org_junit_jupiter_junit_jupiter_api",
         "@maven//:org_junit_jupiter_junit_jupiter_params",
+        "@rhino//rhino",
+    ],
+)
+
+# Fast unit tests for the schema-v2 harness and compare tool. The JUnit5 runner
+# executes exactly one test class per target, so each class gets its own target.
+# Deps are intentionally the full set (strict deps) so any import resolves.
+
+junit5_test(
+    name = "MeasurementPolicyTest",
+    size = "small",
+    srcs = ["src/test/java/org/brail/rhinobenchmarks/test/MeasurementPolicyTest.java"],
+    test_class = "org.brail.rhinobenchmarks.test.MeasurementPolicyTest",
+    deps = [
+        ":rhino-benchmarks",
+        "@maven//:com_fasterxml_jackson_core_jackson_databind",
+        "@maven//:info_picocli_picocli",
+        "@maven//:org_junit_jupiter_junit_jupiter_api",
+        "@rhino//rhino",
+    ],
+)
+
+junit5_test(
+    name = "StatsTest",
+    size = "small",
+    srcs = ["src/test/java/org/brail/rhinobenchmarks/test/StatsTest.java"],
+    test_class = "org.brail.rhinobenchmarks.test.StatsTest",
+    deps = [
+        ":rhino-benchmarks",
+        "@maven//:com_fasterxml_jackson_core_jackson_databind",
+        "@maven//:info_picocli_picocli",
+        "@maven//:org_junit_jupiter_junit_jupiter_api",
+        "@rhino//rhino",
+    ],
+)
+
+junit5_test(
+    name = "ProvenanceTest",
+    size = "small",
+    srcs = ["src/test/java/org/brail/rhinobenchmarks/test/ProvenanceTest.java"],
+    test_class = "org.brail.rhinobenchmarks.test.ProvenanceTest",
+    deps = [
+        ":rhino-benchmarks",
+        "@maven//:com_fasterxml_jackson_core_jackson_databind",
+        "@maven//:info_picocli_picocli",
+        "@maven//:org_junit_jupiter_junit_jupiter_api",
+        "@rhino//rhino",
+    ],
+)
+
+junit5_test(
+    name = "CanaryTest",
+    size = "medium",
+    srcs = ["src/test/java/org/brail/rhinobenchmarks/test/CanaryTest.java"],
+    test_class = "org.brail.rhinobenchmarks.test.CanaryTest",
+    deps = [
+        ":rhino-benchmarks",
+        "@maven//:com_fasterxml_jackson_core_jackson_databind",
+        "@maven//:info_picocli_picocli",
+        "@maven//:org_junit_jupiter_junit_jupiter_api",
+        "@rhino//rhino",
+    ],
+)
+
+junit5_test(
+    name = "CompareTest",
+    size = "small",
+    srcs = ["src/test/java/org/brail/rhinobenchmarks/test/CompareTest.java"],
+    test_class = "org.brail.rhinobenchmarks.test.CompareTest",
+    deps = [
+        ":rhino-benchmarks",
+        "@maven//:com_fasterxml_jackson_core_jackson_databind",
+        "@maven//:info_picocli_picocli",
+        "@maven//:org_junit_jupiter_junit_jupiter_api",
+        "@rhino//rhino",
+    ],
+)
+
+junit5_test(
+    name = "SchemaV2Test",
+    size = "medium",
+    srcs = ["src/test/java/org/brail/rhinobenchmarks/test/SchemaV2Test.java"],
+    test_class = "org.brail.rhinobenchmarks.test.SchemaV2Test",
+    deps = [
+        ":rhino-benchmarks",
+        "@maven//:com_fasterxml_jackson_core_jackson_databind",
+        "@maven//:info_picocli_picocli",
+        "@maven//:org_junit_jupiter_junit_jupiter_api",
         "@rhino//rhino",
     ],
 )

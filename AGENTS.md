@@ -8,7 +8,7 @@ effects of changes to Rhino.
 
 Bazel is the build system; Bazelisk is the recommended launcher.
 
-1. Build: `bazel build //:benchmarks`
+1. Build: `bazel build //:benchmarks` (add `//:compare` for the compare tool)
 2. Run: `bazel-bin/benchmarks`
 3. Test: `bazel test ...`
 
@@ -19,59 +19,113 @@ variability between runs. See "Pitfalls" below.
 
 Useful `bazel-bin/benchmarks` options (see `--help`):
 
-* `-j <file>`: write results as JSON (always do this when comparing runs)
+* `-j <file>`: write results as JSON (schema v2; always do this when comparing)
 * `--name <run>`: label stored in the JSON
-* `-1 <test>`: run a single benchmark by name (fast, ~15-60 s)
+* `-1 <test>`: run a single benchmark by name (fast)
 * `-l`: list all benchmark names
-* `-t <secs>`: timed-window length (default 5)
-* `-w <secs>`: maximum warmup time (default 15, minimum 5)
+* `-t <secs>`: timed-window length (default comes from `--profile`)
+* `-w <secs>`: maximum warmup time (default from `--profile`, minimum 5)
+* `--rounds N`: independent measurement rounds per benchmark (default from profile)
+* `--min-iters N`: minimum iterations per accepted window; `0` disables (default from profile)
+* `--max-window-mult N`: cap an extended window at N×`-t` (default 4)
+* `--profile <name>`: `quick` (default) | `steady` | `protocol` — see below
+* `--revision <text>`: stamp a revision label (e.g. the Rhino git commit) into the output
+* `--canary-only`: run just the machine-health probe and exit
 
-To compare two JSON result files: `./compare.sh a.json b.json` (or the
-`//:compare` Bazel target). Each entry reports `average` nanoseconds per
-iteration (lower is better) plus `median`, `p90`, `p95`, `max`, and a
-`score` (5000 / ms-per-iteration, higher is better). Compute deltas on
-`average`.
+Profiles are presets of `-w`/`-t`/`--min-iters`/`--rounds`; explicit flags always
+override the profile:
+
+* `quick` (default): `-w 15 -t 5 --min-iters 10 --rounds 1` — today's behavior plus the min-iters gate.
+* `steady`: `-w 60 -t 60 --min-iters 30` — the reliable channel for slow / compile-bound benchmarks (e.g. box2d).
+* `protocol`: `--rounds 3 -w 30 -t 20 --min-iters 20` — the merge-gate discipline for one binary.
+
+To compare two JSON result files: `bazel-bin/compare a.json b.json` (or
+`./compare.sh a.json b.json`, or the `//:compare` Bazel target). Each entry
+reports `average` nanoseconds per iteration (lower is better) plus `median`,
+`p90`, `p95`, `max`, and a `score` (5000 / ms-per-iteration, higher is better).
 
 A full run takes roughly 10-20 minutes depending on the machine.
 
+# Output (JSON schema v2)
+
+`-j out.json` writes a self-describing document. Top level:
+
+* `schemaVersion`: `2`
+* `meta`: `timestamp`, `harnessVersion`, `commandLine` (as invoked), `jvm`
+  (javaVersion, vmName, maxMemoryBytes, availableProcessors, `cmdline` — the
+  full JVM command line including `-XX` flags), `os`, `cpu` (model +
+  `loadAvgBefore`/`loadAvgAfter` with `1m`/`5m`/`15m`), `rhino` (version,
+  `jarPath`, `jarSizeBytes`, `jarLastModified`, `revision`), and `canary`
+  (`startNs`, `endNs`, `driftRatio`).
+* `results[]`: `name`, `iterations`, `average`, `averageScore`, `median`,
+  `p90`, `p95`, `max`, `round`, `timesNs` (raw per-iteration nanosecond times),
+  and `quality` (`warmupSucceeded`, `warmupMillis`, `warmupBatches`,
+  `warmupFinalCV`, `warmupBatchDrift`, `windows`, `finalCV`, `accepted`,
+  `rejectReason`, `trendRatio`, `gc{collections,millis}`).
+
+Older v1 files (no `schemaVersion`/`meta`, results without `round`/`timesNs`/
+`quality`) still deserialize; the new fields default. Compare reads both.
+
 # How the harness measures
 
-Per benchmark: warm up (5-15 s) until consecutive batches stabilize, then run
-for the timed window (default 5 s) collecting per-iteration times; if the
-variance exceeds 0.1 the whole window is retried (up to 5 times). Scripts run
+Per benchmark, per round: warm up (batches until batch CV ≤ 0.1 and consecutive-
+batch average drift ≤ 0.1, up to `--warmup`) then run the timed window (`-t`)
+collecting per-iteration nanosecond times. A window is accepted when CV ≤ 0.1
+**and** iterations ≥ `--min-iters`; a stable-but-short window is extended (up to
+`--max-window-mult` × `-t`) to try to reach the minimum. Up to 5 window retries
+per round (`MAX_RERUNS`). The warmup statistics, final CV, `trendRatio`
+(mean of second half / mean of first half — catches "still compiling"), and GC
+deltas are recorded in `quality`, and the raw times in `timesNs`, so the JSON is
+the source of truth (stdout warnings are no longer the only record). Scripts run
 in compiled mode (`EvaluationMethod.Compiler` is Rhino's default). `Math.random`
-is seeded constant. Slow benchmarks (WSL is ~35-45 s per iteration) yield only
-one sample per window.
+is seeded constant. A Rhino-free `Canary` machine-health probe is measured once
+before the first warmup and once after the last window; `driftRatio = end/start`.
 
 # Measuring a change (recommended method)
 
-Full-suite numbers are noisy enough that a single A/B full run cannot
-attribute effects. Observed run-to-run noise between two identical-state full
-runs: total score ±~0.7%, but individual benchmarks can swing 10-50%+.
+Full-suite numbers are noisy enough that a single A/B full run cannot attribute
+effects. Observed run-to-run noise between two identical-state full runs: total
+score ±~0.7%, but individual benchmarks can swing 10-50%+.
 
-1. Run the full suite for the baseline state and the modified state, saving
-   JSON (`-j`). Screen consecutive deltas at roughly ±5%.
-2. Re-run every candidate benchmark **in isolation** (`-1 <test>`) for both
-   states, alternating parent/child, 2-4 rounds per candidate.
-3. Treat an effect as real only when the repeated isolated runs are
-   consistent (nearly all cross-sample differences agree in sign) and clearly
-   outside the ~±3% isolated-run noise floor. Borderline effects get more
-   rounds. Judge slow benchmarks (WSL) on repeated isolated runs, since each
-   window holds a single iteration.
+Use the `protocol` profile to get the merge-gate discipline from one binary per
+state (three external commands for an A/B):
+
+1. Baseline: `bazel build --override_module=rhino=<baseline> //:benchmarks //:compare` then
+   `bazel-bin/benchmarks --profile protocol --revision <sha> -j base.json`
+2. Candidate: repeat with `--override_module=rhino=<candidate>` and `-j cand.json`
+3. Compare: `bazel-bin/compare base.json cand.json` (or `./compare.sh base.json cand.json`)
+
+Compare v2 pairs results by benchmark `name` and `round` index, and reports
+per-round paired deltas with a sign-agreement test, the median-of-medians delta
+per benchmark, and a suite-level **geomean** of those deltas. Flags:
+`REGRESSION` (delta ≥ `--fail-pct`, default 4), `IMPROVEMENT` (≤ -4), `NOISY`
+(round spread or within-run CV > `--noisy-pct`, default 3), `UNSTEADY`
+(`trendRatio` outside [0.9, 1.1]), `REJECTED` (`quality.accepted == false`), and
+`MISMATCH` (provenance divergence across files). It exits nonzero iff any
+benchmark is a `REGRESSION`, so it works as a merge gate ("no ≥4% loss
+anywhere"). `--json out.json` emits the full analysis; stdout is a compact table.
+
+Treat an effect as real only when repeated isolated runs are consistent (signs
+agree across rounds) and clearly outside the ~±3% isolated-run noise floor.
+Borderline effects get more rounds. Judge slow benchmarks (WSL) on repeated
+isolated runs, since each window holds a single iteration. Always sanity-check
+`meta.rhino`, `meta.canary`, and any `MISMATCH` before trusting deltas.
 
 # Benchmarking different Rhino states
 
-MODULE.bazel points the `rhino` module at `../rhino` via
-`local_path_override`. To benchmark another checkout, branch, or commit
-without editing MODULE.bazel, pass an override on the command line:
+The checked-in `MODULE.bazel` pulls `rhino` from GitHub (a pinned commit on
+mozilla/rhino `master`). To benchmark another checkout, branch, or commit
+without editing `MODULE.bazel`, pass an override on the command line:
 
-    bazel build --override_module=rhino=/path/to/rhino-checkout //:benchmarks
+    bazel build --override_module=rhino=/path/to/rhino-checkout //:benchmarks //:compare
 
-Git worktrees of specific commits work well for this. After building, sanity
-check which Rhino you will actually run: the binary loads
-`bazel-bin/benchmarks.runfiles/_main/../rhino+/rhino/librhino.jar`; disassemble
-a marker class from it (e.g. `javap -p` on a class your change touched) to
-confirm the state before starting a long run.
+Git worktrees of specific commits work well for this. Every run now records
+`meta.rhino` (version, `jarPath`, size, mtime) and the `--revision` you pass, so
+you can confirm which Rhino you actually ran **from the output** instead of
+disassembling the runfiles jar. (To benchmark two states back-to-back without
+the runfiles swap hazard, build each into its own `--output_base` or copy the
+built `benchmarks` + `benchmarks.runfiles` tree aside, e.g. `dist/A`, and run
+those directly.)
 
 # Pitfalls
 
@@ -87,6 +141,14 @@ confirm the state before starting a long run.
 * **Keep the machine quiet.** Results are sensitive to CPU load and frequency;
   avoid other heavy work on the box during runs.
 * **Don't trust single full-suite deltas** — see the measurement method above.
+* **Machine-state changes.** `meta.canary.driftRatio`, `meta.cpu.loadAvg*`, and
+  compare's `MISMATCH` check now surface these. If the canary drifts or load
+  diverges between the runs you are comparing, the deltas may reflect the
+  machine, not the code.
+* **Tiny samples are flagged, not hidden.** A window with too few iterations
+  (e.g. a compile-bound slow mode) is kept but marked `quality.accepted=false,
+  rejectReason="too-few-iters"` and flagged `REJECTED` by compare. Don't treat
+  rejected data as a clean measurement.
 
 # Building
 

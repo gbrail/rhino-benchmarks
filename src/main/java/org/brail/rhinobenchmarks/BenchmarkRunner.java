@@ -3,6 +3,7 @@ package org.brail.rhinobenchmarks;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.Reader;
+import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -33,13 +34,22 @@ public class BenchmarkRunner {
   @SuppressWarnings("unused")
   public static volatile Object blackhole;
 
-  private static final double GOOD_VARIANCE = 0.1;
   private static final int WARMUP_BATCH = 5;
   private static final int MAX_RERUNS = 5;
   // 100 milliseconds
   private static final long QUICK_BENCHMARK = 100 * 1000000;
 
   private record RunArgs(VarScope scope, Scriptable thisObj, Callable run) {}
+
+  /**
+   * The result of one benchmark round: the accepted (or final) window's raw per-iteration
+   * nanosecond times plus the measurement quality record describing how they were produced.
+   */
+  public record Measurement(List<Long> times, Quality quality) {}
+
+  /** Statistics collected during the warmup phase. */
+  record WarmupStats(
+      boolean succeeded, long millis, int batches, double finalCV, double batchDrift) {}
 
   private BenchmarkRunner(List<String> files) {
     this.files = files;
@@ -123,8 +133,7 @@ public class BenchmarkRunner {
                 System.out.println(args[0].toString());
               } else {
                 System.out.println(
-                    String.join(
-                        ", ", Stream.of(args).map(Object::toString).toArray(String[]::new)));
+                    String.join(", ", Stream.of(args).map(Object::toString).toArray(String[]::new)));
               }
             });
     Performance.init(cx, scope);
@@ -149,31 +158,107 @@ public class BenchmarkRunner {
     }
   }
 
-  public List<Long> run(Duration warmupMin, Duration warmupMax, Duration d)
+  /**
+   * Run one full measurement round: warm up, then collect timed windows until one is stable (or
+   * the retry cap is reached), extending a stable window that is short on iterations. Returns the
+   * raw per-iteration times plus a {@link Quality} record.
+   *
+   * @param warmupMin minimum warmup time before stability is accepted
+   * @param warmupMax maximum warmup time
+   * @param windowDuration length of one timed window
+   * @param minIters minimum accepted iterations per window; {@code <= 0} disables the gate
+   * @param maxWindow maximum total length of an extended window
+   */
+  public Measurement run(
+      Duration warmupMin,
+      Duration warmupMax,
+      Duration windowDuration,
+      int minIters,
+      Duration maxWindow)
       throws IOException, BenchmarkException {
     try (var cx = CONTEXT_FACTORY.enterContext()) {
       var a = initialize(cx);
-      warmUp(cx, a, warmupMin, warmupMax);
-      ArrayList<Long> results = null;
-      double variance = 0;
+      WarmupStats warmup = warmUp(cx, a, warmupMin, warmupMax);
+
+      List<Long> times = null;
+      int windows = 0;
+      Quality.Gc gcBefore = null;
+      Quality.Gc gcAfter = null;
       for (int i = 0; i < MAX_RERUNS; i++) {
-        results = new ArrayList<>();
-        long start = System.currentTimeMillis();
-        long end = start + d.toMillis();
+        gcBefore = sampleGc();
+        long windowStart = System.currentTimeMillis();
+        times = new ArrayList<>();
+        long end = windowStart + windowDuration.toMillis();
         while (System.currentTimeMillis() < end) {
-          long t = runOnce(cx, a);
-          results.add(t);
+          times.add(runOnce(cx, a));
         }
-        variance = Utils.calculateVariance(results);
-        if (variance <= GOOD_VARIANCE) {
-          return results;
-        } else if (i < (MAX_RERUNS - 1)) {
-          System.out.printf("Re-running because variance is %.2f\n", variance);
+        windows = i + 1;
+        double cv = Utils.calculateVariance(times);
+        if (cv <= MeasurementPolicy.GOOD_VARIANCE) {
+          // Stable window. If it is short on iterations, extend it (up to maxWindow) to satisfy
+          // the min-iters gate; the data is kept either way and quality records the outcome.
+          if (minIters > 0 && times.size() < minIters) {
+            long extendEnd = windowStart + maxWindow.toMillis();
+            while (times.size() < minIters && System.currentTimeMillis() < extendEnd) {
+              times.add(runOnce(cx, a));
+            }
+          }
+          gcAfter = sampleGc();
+          break;
+        }
+        if (i < (MAX_RERUNS - 1)) {
+          System.out.printf("Re-running because variance is %.2f\n", cv);
         }
       }
-      System.out.printf("WARNING: Too much variance: %.2f\n", variance);
-      return results;
+      if (gcAfter == null) {
+        // Exhausted the retries without a stable window; keep the last window's data.
+        gcAfter = sampleGc();
+        System.out.printf("WARNING: Too much variance: %.2f\n", Utils.calculateVariance(times));
+      }
+      Quality quality = buildQuality(warmup, times, minIters, windows, gcBefore, gcAfter);
+      return new Measurement(times, quality);
     }
+  }
+
+  private static Quality buildQuality(
+      WarmupStats warmup,
+      List<Long> times,
+      int minIters,
+      int windows,
+      Quality.Gc before,
+      Quality.Gc after) {
+    Quality wq = MeasurementPolicy.evaluate(times, minIters, windows);
+    long collections = Math.max(0, after.collections() - before.collections());
+    long gcMillis = Math.max(0, after.millis() - before.millis());
+    return new Quality(
+        warmup.succeeded(),
+        warmup.millis(),
+        warmup.batches(),
+        warmup.finalCV(),
+        warmup.batchDrift(),
+        wq.windows(),
+        wq.finalCV(),
+        wq.accepted(),
+        wq.rejectReason(),
+        wq.trendRatio(),
+        new Quality.Gc(collections, gcMillis));
+  }
+
+  /** Cumulative GC collections/time across all collectors; deltas are taken around a window. */
+  private static Quality.Gc sampleGc() {
+    long collections = 0;
+    long millis = 0;
+    for (var bean : ManagementFactory.getGarbageCollectorMXBeans()) {
+      long c = bean.getCollectionCount();
+      long t = bean.getCollectionTime();
+      if (c >= 0) {
+        collections += c;
+      }
+      if (t >= 0) {
+        millis += t;
+      }
+    }
+    return new Quality.Gc(collections, millis);
   }
 
   private long runOnce(Context cx, RunArgs r) {
@@ -204,12 +289,16 @@ public class BenchmarkRunner {
     }
   }
 
-  private void warmUp(Context cx, RunArgs r, Duration warmupMin, Duration warmupMax) {
-    long now = System.currentTimeMillis();
-    long endMin = now + warmupMin.toMillis();
-    long end = now + warmupMax.toMillis();
+  private WarmupStats warmUp(Context cx, RunArgs r, Duration warmupMin, Duration warmupMax) {
+    long start = System.currentTimeMillis();
+    long endMin = start + warmupMin.toMillis();
+    long end = start + warmupMax.toMillis();
     List<Long> previousBatch = null;
-    List<Long> batch;
+    int batches = 0;
+    double finalCV = 0;
+    double batchDrift = 0;
+    boolean succeeded = false;
+
     long firstTime = runOnce(cx, r);
     int warmupBatch = WARMUP_BATCH;
     // Larger batches for faster benchmarks
@@ -217,28 +306,35 @@ public class BenchmarkRunner {
       warmupBatch *= 10;
     }
     while (System.currentTimeMillis() < end) {
-      batch = new ArrayList<>(warmupBatch);
+      var batch = new ArrayList<Long>(warmupBatch);
       for (int j = 0; j < warmupBatch; j++) {
-        long elapsed = runOnce(cx, r);
-        batch.add(elapsed);
+        batch.add(runOnce(cx, r));
       }
+      batches++;
       double batchVariance = Utils.calculateVariance(batch);
-      if (batchVariance <= GOOD_VARIANCE
-          && previousBatch != null
-          && System.currentTimeMillis() > endMin) {
-        // Not too much variance in the batch
+      finalCV = batchVariance;
+      if (previousBatch != null) {
         double avg = Utils.average(batch);
         double lastAvg = Utils.average(previousBatch);
-        double change = Math.abs(avg - lastAvg) / lastAvg;
-        if (change <= GOOD_VARIANCE) {
-          // This batch and the last batch are also fairly close
-          // We are likely warmed up
-          return;
-        }
+        batchDrift = lastAvg == 0 ? 0 : Math.abs(avg - lastAvg) / lastAvg;
+      }
+      if (batchVariance <= MeasurementPolicy.GOOD_VARIANCE
+          && previousBatch != null
+          && System.currentTimeMillis() > endMin
+          && batchDrift <= MeasurementPolicy.GOOD_VARIANCE) {
+        // This batch and the last are stable and close: we are likely warmed up.
+        succeeded = true;
+        break;
       }
       previousBatch = batch;
     }
-    System.out.printf("Never got to <%.2f in %d seconds\n", GOOD_VARIANCE, warmupMax.toSeconds());
+    if (!succeeded) {
+      System.out.printf(
+          "Never got to <%.2f in %d seconds\n",
+          MeasurementPolicy.GOOD_VARIANCE, warmupMax.toSeconds());
+    }
+    long millis = System.currentTimeMillis() - start;
+    return new WarmupStats(succeeded, millis, batches, finalCV, batchDrift);
   }
 
   private static class BenchmarkContextFactory extends ContextFactory {

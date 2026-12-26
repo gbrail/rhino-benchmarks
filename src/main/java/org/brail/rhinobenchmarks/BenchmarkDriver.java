@@ -7,14 +7,29 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
+import java.util.TreeMap;
 import org.mozilla.javascript.RhinoException;
 
 /** This class loads all the benchmarks and runs them. */
 public class BenchmarkDriver {
   private final HashMap<String, BenchmarkRunner> benchmarks = new HashMap<>();
   private final ArrayList<Result> allResults = new ArrayList<>();
+
+  /**
+   * The full measurement protocol for one invocation: how long to warm up, how long each timed
+   * window is, the minimum-iteration gate, the maximum length of an extended window, and how many
+   * independent rounds (fresh warmup + window each) to run per benchmark.
+   */
+  public record MeasurementConfig(
+      Duration warmupMin,
+      Duration warmupMax,
+      Duration windowDuration,
+      int minIters,
+      Duration maxWindow,
+      int rounds) {}
 
   /**
    * Load a single JavaScript source file. It will be run in its own isolated scope and with its own
@@ -62,35 +77,38 @@ public class BenchmarkDriver {
     test.dryRun();
   }
 
-  /**
-   * Run each benchmark. First it will be run between "warmupMin" and "warmupMax" time until five
-   * ierations in a row produce a relatively consistent result. Then, it will be run for "d" time
-   * and all the results will be gathered. If the variation between results is too great, it will
-   * retry the run.
-   */
-  public void runAll(Duration warmupMin, Duration warmupMax, Duration d)
-      throws BenchmarkException, IOException {
+  /** Run every benchmark under the given measurement config. */
+  public void runAll(MeasurementConfig cfg) throws BenchmarkException, IOException {
     for (var e : benchmarks.entrySet()) {
-      System.out.println(e.getKey() + "...");
-      var timings = e.getValue().run(warmupMin, warmupMax, d);
-      var result = makeResult(e.getKey(), timings);
-      result.print();
-      allResults.add(result);
+      runBenchmark(e.getKey(), e.getValue(), cfg);
     }
   }
 
-  /** Run just one benchmark. */
-  public void runOne(String name, Duration warmupMin, Duration warmupMax, Duration d)
-      throws BenchmarkException, IOException {
+  /** Run just one benchmark under the given measurement config. */
+  public void runOne(String name, MeasurementConfig cfg) throws BenchmarkException, IOException {
     var test = benchmarks.get(name);
     if (test == null) {
       System.out.println("No benchmark named \"" + name + "\"");
       return;
     }
-    var timings = test.run(warmupMin, warmupMax, d);
-    var result = makeResult(name, timings);
-    result.print();
-    allResults.add(result);
+    runBenchmark(name, test, cfg);
+  }
+
+  private void runBenchmark(String name, BenchmarkRunner runner, MeasurementConfig cfg)
+      throws BenchmarkException, IOException {
+    System.out.println(name + "...");
+    for (int round = 0; round < cfg.rounds(); round++) {
+      var m =
+          runner.run(
+              cfg.warmupMin(),
+              cfg.warmupMax(),
+              cfg.windowDuration(),
+              cfg.minIters(),
+              cfg.maxWindow());
+      var result = makeResult(name, round, m.times(), m.quality());
+      result.print();
+      allResults.add(result);
+    }
   }
 
   public Collection<String> testNames() {
@@ -105,23 +123,48 @@ public class BenchmarkDriver {
     return allResults;
   }
 
+  /**
+   * Print a compact summary: one line per benchmark round, plus a median-of-medians line for
+   * benchmarks that ran more than one round. Rejected results are flagged inline.
+   */
   public void summarizeResults(PrintStream out) {
-    allResults.stream()
-        .sorted()
-        .forEach(
-            (r) -> {
-              out.printf(
-                  "%s:\t%s\tscore: %.2f\n", r.name, Utils.formatNanos(r.average), score(r.average));
-            });
+    var byName = new TreeMap<String, List<Result>>();
+    for (var r : allResults) {
+      byName.computeIfAbsent(r.name(), k -> new ArrayList<>()).add(r);
+    }
+    for (var e : byName.entrySet()) {
+      var rounds = e.getValue();
+      rounds.sort(Comparator.comparingInt(Result::round));
+      boolean multi = rounds.size() > 1;
+      for (var r : rounds) {
+        String suffix =
+            (r.quality() != null && !r.quality().accepted())
+                ? "  [REJECTED: " + r.quality().rejectReason() + "]"
+                : "";
+        out.printf(
+            "%s%s:\t%s\tscore: %.2f%s\n",
+            r.name(),
+            multi ? "[r" + r.round() + "]" : "",
+            Utils.formatNanos(r.average()),
+            score(r.average()),
+            suffix);
+      }
+      if (multi) {
+        var medians = rounds.stream().map(Result::median).toList();
+        double mom = Stats.medianOfMedians(medians);
+        out.printf(
+            "%s[median-of-medians]:\t%s\tscore: %.2f\n",
+            e.getKey(), Utils.formatNanos((long) mom), score((long) mom));
+      }
+    }
   }
 
-  private static Result makeResult(String name, List<Long> timings) {
+  private static Result makeResult(String name, int round, List<Long> timings, Quality quality) {
     long[] allTimings = new long[timings.size()];
-    int i = 0;
     long totalTime = 0;
-    for (var t : timings) {
-      allTimings[i++] = t;
-      totalTime += t;
+    for (int i = 0; i < timings.size(); i++) {
+      allTimings[i] = timings.get(i);
+      totalTime += allTimings[i];
     }
     Arrays.sort(allTimings);
     long average = totalTime / allTimings.length;
@@ -130,16 +173,13 @@ public class BenchmarkDriver {
         allTimings.length,
         average,
         score(average),
-        getP(allTimings, 50),
-        getP(allTimings, 90),
-        getP(allTimings, 95),
-        allTimings[allTimings.length - 1]);
-  }
-
-  private static long getP(long[] results, int pct) {
-    assert pct < 100;
-    int ix = (results.length * pct) / 100;
-    return results[ix];
+        Stats.percentile(allTimings, 50),
+        Stats.percentile(allTimings, 90),
+        Stats.percentile(allTimings, 95),
+        allTimings[allTimings.length - 1],
+        round,
+        timings,
+        quality);
   }
 
   private static double score(long average) {
@@ -154,10 +194,14 @@ public class BenchmarkDriver {
       long median,
       long p90,
       long p95,
-      long max)
+      long max,
+      int round,
+      List<Long> timesNs,
+      Quality quality)
       implements Comparable<Result> {
     public void print() {
       System.out.println("  Name:       " + name);
+      System.out.println("  Round:      " + round);
       System.out.println("  Iterations: " + iterations);
       System.out.println("  Average:    " + Utils.formatNanos(average));
       System.out.println("  Score:      " + String.format("%.2f", averageScore));
@@ -165,13 +209,24 @@ public class BenchmarkDriver {
       System.out.println("  P90:        " + Utils.formatNanos(p90));
       System.out.println("  P95:        " + Utils.formatNanos(p95));
       System.out.println("  Max:        " + Utils.formatNanos(max));
+      if (quality != null && !quality.accepted()) {
+        System.out.println("  Quality:    REJECTED (" + quality.rejectReason() + ")");
+      }
     }
 
     @Override
     public int compareTo(Result r) {
-      return name.compareTo(r.name);
+      int c = name.compareTo(r.name);
+      if (c != 0) {
+        return c;
+      }
+      return Integer.compare(round, r.round);
     }
   }
 
-  public record Results(String name, List<BenchmarkDriver.Result> results) {}
+  /**
+   * Top-level JSON document. {@code schemaVersion} is 2 for runs produced by this harness; v1 files
+   * (no schemaVersion, no meta) still deserialize, with the new fields defaulting.
+   */
+  public record Results(int schemaVersion, String name, Meta meta, List<Result> results) {}
 }
