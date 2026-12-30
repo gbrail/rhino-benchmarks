@@ -28,6 +28,8 @@ Useful `bazel-bin/benchmarks` options (see `--help`):
 * `--rounds N`: independent measurement rounds per benchmark (default from profile)
 * `--min-iters N`: minimum iterations per accepted window; `0` disables (default from profile)
 * `--max-window-mult N`: cap an extended window at N×`-t` (default 4)
+* `--expand-targets`: split a benchmark whose script exposes `targets()` into one result per sub-test (see "Expanded targets" below); currently only WSL
+* `--target-window <secs>`: per-sub-test window length when expanding (default 1)
 * `--profile <name>`: `quick` (default) | `steady` | `protocol` — see below
 * `--revision <text>`: stamp a revision label (e.g. the Rhino git commit) into the output
 * `--canary-only`: run just the machine-health probe and exit
@@ -80,6 +82,34 @@ the source of truth (stdout warnings are no longer the only record). Scripts run
 in compiled mode (`EvaluationMethod.Compiler` is Rhino's default). `Math.random`
 is seeded constant. A Rhino-free `Canary` machine-health probe is measured once
 before the first warmup and once after the last window; `driftRatio = end/start`.
+
+# Expanded targets (WSL per-test)
+
+WSL is a large suite: one `runIteration` executes ~285 named compiler tests, so
+an iteration takes tens of seconds, a normal window yields ~1 sample, and a
+regression in any one test is invisible in the aggregate. A benchmark script can
+opt into per-sub-test measurement by exposing a `targets()` method returning an
+array of `{name, run}` objects. WSL's hook lives in
+`src/main/resources/wsl-targets.js` (loaded into the WSL scope after `Test.js`;
+the JetStream submodule itself is not modified).
+
+Run it with `--expand-targets`:
+
+    bazel-bin/benchmarks -1 WSL --expand-targets --target-window 0.5 -j wsl.json
+
+The harness loads WSL once, warms the whole suite up once (a shared warmup, since
+the sub-tests exercise common compiler machinery), then measures each sub-test in
+its own `--target-window`. Each becomes a result named `WSL/<test>`. Sub-test
+times span ~0.1 ms to ~1.4 s, so choose `--target-window`/`--min-iters` so slow
+sub-tests can reach the iteration gate; too-short windows leave them flagged
+`too-few-iters`. Note this is a few minutes for the full 285-test suite.
+
+Expanded output stays readable through hierarchical roll-up: the stdout summary
+collapses an expanded group to one line (`WSL: 285 tests, N rejected, geomean
+score X, slowest: ...`); the JSON keeps every `WSL/<test>` leaf; and `compare`
+counts each group once in the suite geomean (WSL is one vote, not 285) and shows
+one group row by default. `compare --show-subtests` prints the per-test rows, and
+`compare --json` always carries full per-leaf and per-group detail.
 
 # Measuring a change (recommended method)
 

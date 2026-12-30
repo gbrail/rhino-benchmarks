@@ -28,8 +28,14 @@ flags always override the profile:
     bazel-bin/benchmarks --profile protocol  # merge-gate: --rounds 3 -w 30 -t 20 --min-iters 20
 
 Run `bazel-bin/benchmarks --help` for every option (`--rounds`, `--min-iters`,
-`--max-window-mult`, `--revision`, `--canary-only`, …) and
-`bazel-bin/compare --help` for the compare tool.
+`--max-window-mult`, `--revision`, `--canary-only`, `--expand-targets`,
+`--target-window`, …) and `bazel-bin/compare --help` for the compare tool.
+
+WSL is a large suite (~285 tests in one iteration). `--expand-targets` measures
+each test individually — one shared warmup, then a `--target-window` per test —
+and the results roll up hierarchically so the suite stays readable:
+
+    bazel-bin/benchmarks -1 WSL --expand-targets --target-window 0.5 -j wsl.json
 
 ## Comparing results
 
@@ -39,11 +45,13 @@ Run `bazel-bin/benchmarks --help` for every option (`--rounds`, `--min-iters`,
 The first file is the baseline; the rest are candidate visits. Compare pairs
 results by benchmark name and round, reports per-round paired deltas with a
 sign-agreement test, the median-of-medians delta per benchmark, and a suite-level
-geomean. It flags `REGRESSION` / `IMPROVEMENT` / `NOISY` / `UNSTEADY` /
-`REJECTED` / `MISMATCH`, and exits nonzero if any benchmark regresses by
-`--fail-pct` (default 4) or more, so it can gate a merge. `--json out.json`
-writes the full analysis; stdout is a compact table. See **AGENTS.md** for the
-recommended measurement methodology.
+geomean. Expanded groups (e.g. `WSL/<test>`) roll up: the suite geomean counts
+each group once, the table shows one group row by default, and `--show-subtests`
+prints the per-test rows. It flags `REGRESSION` / `IMPROVEMENT` / `NOISY` /
+`UNSTEADY` / `REJECTED` / `MISMATCH`, and exits nonzero if any benchmark
+regresses by `--fail-pct` (default 4) or more, so it can gate a merge.
+`--json out.json` writes the full analysis; stdout is a compact table. See
+**AGENTS.md** for the recommended measurement methodology.
 
 ## Output format (schema v2)
 

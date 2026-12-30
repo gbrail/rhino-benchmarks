@@ -19,6 +19,7 @@ import org.mozilla.javascript.Context;
 import org.mozilla.javascript.ContextFactory;
 import org.mozilla.javascript.Function;
 import org.mozilla.javascript.LambdaFunction;
+import org.mozilla.javascript.NativeArray;
 import org.mozilla.javascript.NativeConsole;
 import org.mozilla.javascript.NativePromise;
 import org.mozilla.javascript.ScriptRuntime;
@@ -40,6 +41,16 @@ public class BenchmarkRunner {
   private static final long QUICK_BENCHMARK = 100 * 1000000;
 
   private record RunArgs(VarScope scope, Scriptable thisObj, Callable run) {}
+
+  /** A named run-target exposed by a multi-target benchmark script (e.g. one WSL test). */
+  record Target(String name, Callable run) {}
+
+  /**
+   * One measurement produced by {@link #run}. {@code targetName} is {@code null} for a normal
+   * (monolithic) benchmark; otherwise it names the sub-target measured, which the driver reports as
+   * {@code <benchmark>/<targetName>}.
+   */
+  public record NamedMeasurement(String targetName, int round, Measurement measurement) {}
 
   /**
    * The result of one benchmark round: the accepted (or final) window's raw per-iteration
@@ -159,65 +170,127 @@ public class BenchmarkRunner {
   }
 
   /**
-   * Run one full measurement round: warm up, then collect timed windows until one is stable (or
-   * the retry cap is reached), extending a stable window that is short on iterations. Returns the
-   * raw per-iteration times plus a {@link Quality} record.
+   * Measure this benchmark according to {@code cfg}.
    *
-   * @param warmupMin minimum warmup time before stability is accepted
-   * @param warmupMax maximum warmup time
-   * @param windowDuration length of one timed window
-   * @param minIters minimum accepted iterations per window; {@code <= 0} disables the gate
-   * @param maxWindow maximum total length of an extended window
+   * <p>If the script exposes {@code targets()} and {@code cfg.expandTargets()} is set, this is a
+   * <b>multi-target</b> measurement: the whole workload is warmed up once (a shared warmup, since
+   * the targets exercise common machinery), then each target gets its own short timed window. One
+   * {@link NamedMeasurement} is returned per target (round 0). Otherwise this is a normal
+   * measurement: {@code cfg.rounds()} independent rounds, each a fresh warmup plus a timed window,
+   * one {@link NamedMeasurement} per round with a {@code null} target name.
    */
-  public Measurement run(
-      Duration warmupMin,
-      Duration warmupMax,
-      Duration windowDuration,
-      int minIters,
-      Duration maxWindow)
+  public List<NamedMeasurement> run(BenchmarkDriver.MeasurementConfig cfg)
       throws IOException, BenchmarkException {
     try (var cx = CONTEXT_FACTORY.enterContext()) {
       var a = initialize(cx);
-      WarmupStats warmup = warmUp(cx, a, warmupMin, warmupMax);
-
-      List<Long> times = null;
-      int windows = 0;
-      Quality.Gc gcBefore = null;
-      Quality.Gc gcAfter = null;
-      for (int i = 0; i < MAX_RERUNS; i++) {
-        gcBefore = sampleGc();
-        long windowStart = System.currentTimeMillis();
-        times = new ArrayList<>();
-        long end = windowStart + windowDuration.toMillis();
-        while (System.currentTimeMillis() < end) {
-          times.add(runOnce(cx, a));
+      List<Target> targets = discoverTargets(cx, a);
+      var out = new ArrayList<NamedMeasurement>();
+      if (cfg.expandTargets() && !targets.isEmpty()) {
+        WarmupStats warmup = warmUp(cx, a, cfg.warmupMin(), cfg.warmupMax());
+        Duration targetMaxWindow = cfg.targetWindow().multipliedBy(cfg.maxWindowMult());
+        for (Target t : targets) {
+          var tArgs = new RunArgs(a.scope(), a.thisObj(), t.run());
+          Measurement m =
+              measureWindow(
+                  cx, tArgs, cfg.targetWindow(), cfg.minIters(), targetMaxWindow, warmup);
+          out.add(new NamedMeasurement(t.name(), 0, m));
         }
-        windows = i + 1;
-        double cv = Utils.calculateVariance(times);
-        if (cv <= MeasurementPolicy.GOOD_VARIANCE) {
-          // Stable window. If it is short on iterations, extend it (up to maxWindow) to satisfy
-          // the min-iters gate; the data is kept either way and quality records the outcome.
-          if (minIters > 0 && times.size() < minIters) {
-            long extendEnd = windowStart + maxWindow.toMillis();
-            while (times.size() < minIters && System.currentTimeMillis() < extendEnd) {
-              times.add(runOnce(cx, a));
-            }
-          }
-          gcAfter = sampleGc();
-          break;
-        }
-        if (i < (MAX_RERUNS - 1)) {
-          System.out.printf("Re-running because variance is %.2f\n", cv);
+      } else {
+        Duration maxWindow = cfg.windowDuration().multipliedBy(cfg.maxWindowMult());
+        for (int round = 0; round < cfg.rounds(); round++) {
+          WarmupStats warmup = warmUp(cx, a, cfg.warmupMin(), cfg.warmupMax());
+          Measurement m =
+              measureWindow(cx, a, cfg.windowDuration(), cfg.minIters(), maxWindow, warmup);
+          out.add(new NamedMeasurement(null, round, m));
         }
       }
-      if (gcAfter == null) {
-        // Exhausted the retries without a stable window; keep the last window's data.
-        gcAfter = sampleGc();
-        System.out.printf("WARNING: Too much variance: %.2f\n", Utils.calculateVariance(times));
-      }
-      Quality quality = buildQuality(warmup, times, minIters, windows, gcBefore, gcAfter);
-      return new Measurement(times, quality);
+      return out;
     }
+  }
+
+  /**
+   * If the benchmark script exposes a {@code targets()} method returning an array of
+   * {@code {name, run}} objects, enumerate them. Returns an empty list otherwise (the common case),
+   * so callers fall back to monolithic measurement. Never throws: a broken or absent {@code
+   * targets()} just means "no targets".
+   */
+  private static List<Target> discoverTargets(Context cx, RunArgs a) {
+    Object targetsObj = ScriptableObject.getProperty(a.thisObj(), "targets");
+    if (!(targetsObj instanceof Function f)) {
+      return List.of();
+    }
+    Object result;
+    try {
+      result = f.call(cx, a.scope(), a.thisObj(), ScriptRuntime.emptyArgs);
+    } catch (RuntimeException e) {
+      return List.of();
+    }
+    if (!(result instanceof NativeArray na)) {
+      return List.of();
+    }
+    var targets = new ArrayList<Target>();
+    for (int i = 0; i < na.size(); i++) {
+      Object elem = na.get(i);
+      if (!(elem instanceof Scriptable e)) {
+        continue;
+      }
+      Object nameObj = ScriptableObject.getProperty(e, "name");
+      Object runObj = ScriptableObject.getProperty(e, "run");
+      if (nameObj instanceof String name && runObj instanceof Callable run) {
+        targets.add(new Target(name, run));
+      }
+    }
+    return targets;
+  }
+
+  /**
+   * Run timed windows for one run-target until a window is stable (or the retry cap is reached),
+   * extending a stable window that is short on iterations. Returns the raw times plus quality.
+   */
+  private Measurement measureWindow(
+      Context cx,
+      RunArgs a,
+      Duration windowDuration,
+      int minIters,
+      Duration maxWindow,
+      WarmupStats warmup) {
+    List<Long> times = null;
+    int windows = 0;
+    Quality.Gc gcBefore = null;
+    Quality.Gc gcAfter = null;
+    for (int i = 0; i < MAX_RERUNS; i++) {
+      gcBefore = sampleGc();
+      long windowStart = System.currentTimeMillis();
+      times = new ArrayList<>();
+      long end = windowStart + windowDuration.toMillis();
+      while (System.currentTimeMillis() < end) {
+        times.add(runOnce(cx, a));
+      }
+      windows = i + 1;
+      double cv = Utils.calculateVariance(times);
+      if (cv <= MeasurementPolicy.GOOD_VARIANCE) {
+        // Stable window. If short on iterations, extend it (up to maxWindow) to satisfy the
+        // min-iters gate; the data is kept either way and quality records the outcome.
+        if (minIters > 0 && times.size() < minIters) {
+          long extendEnd = windowStart + maxWindow.toMillis();
+          while (times.size() < minIters && System.currentTimeMillis() < extendEnd) {
+            times.add(runOnce(cx, a));
+          }
+        }
+        gcAfter = sampleGc();
+        break;
+      }
+      if (i < (MAX_RERUNS - 1)) {
+        System.out.printf("Re-running because variance is %.2f\n", cv);
+      }
+    }
+    if (gcAfter == null) {
+      // Exhausted the retries without a stable window; keep the last window's data.
+      gcAfter = sampleGc();
+      System.out.printf("WARNING: Too much variance: %.2f\n", Utils.calculateVariance(times));
+    }
+    Quality quality = buildQuality(warmup, times, minIters, windows, gcBefore, gcAfter);
+    return new Measurement(times, quality);
   }
 
   private static Quality buildQuality(

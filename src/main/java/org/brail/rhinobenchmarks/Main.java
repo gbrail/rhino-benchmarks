@@ -27,6 +27,7 @@ public class Main implements Callable<Integer> {
 
   private static final int MIN_WARMUP = 5;
   private static final int DEFAULT_MAX_WINDOW_MULT = 4;
+  private static final double DEFAULT_TARGET_WINDOW = 1.0;
 
   @CommandLine.Option(names = {"--name"}, description = "A name to put on the output")
   private String runName;
@@ -75,6 +76,19 @@ public class Main implements Callable<Integer> {
       names = {"--max-window-mult"},
       description = "Extended-window cap as a multiple of -t (default 4)")
   private Integer maxWindowMultOpt;
+
+  @CommandLine.Option(
+      names = {"--expand-targets"},
+      description =
+          "Expand benchmarks whose script exposes targets() into one result per target"
+              + " (e.g. WSL's individual tests). Off by default; the whole workload is warmed up"
+              + " once, then each target gets its own --target-window.")
+  private boolean expandTargets;
+
+  @CommandLine.Option(
+      names = {"--target-window"},
+      description = "Per-target timed-window length in seconds when expanding targets (default 1)")
+  private Double targetWindowSecs;
 
   @CommandLine.Option(
       names = {"--canary-only"},
@@ -202,16 +216,19 @@ public class Main implements Callable<Integer> {
       rounds = roundsOpt;
     }
     int maxWindowMult = maxWindowMultOpt != null ? maxWindowMultOpt : DEFAULT_MAX_WINDOW_MULT;
+    double twSecs = targetWindowSecs != null ? targetWindowSecs : DEFAULT_TARGET_WINDOW;
 
     Duration windowDuration = Duration.ofSeconds(Math.max(1, t));
-    Duration maxWindow = windowDuration.multipliedBy(Math.max(1, maxWindowMult));
+    Duration targetWindow = Duration.ofMillis(Math.max(1, (long) (twSecs * 1000)));
     return new BenchmarkDriver.MeasurementConfig(
         Duration.ofSeconds(MIN_WARMUP),
         Duration.ofSeconds(Math.max(MIN_WARMUP, w)),
         windowDuration,
         minIters,
-        maxWindow,
-        Math.max(1, rounds));
+        Math.max(1, maxWindowMult),
+        Math.max(1, rounds),
+        expandTargets,
+        targetWindow);
   }
 
   private Meta buildMeta(

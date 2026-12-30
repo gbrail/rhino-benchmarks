@@ -20,17 +20,20 @@ import picocli.CommandLine;
  * Compare two or more benchmark result files (schema v1 or v2).
  *
  * <p>The first positional file is the <b>baseline</b>; any remaining files are <b>candidate</b>
- * visits. Within each file, results are paired with the other side by benchmark {@code name} and by
- * {@code round} index (v1 files, which have no {@code round}, are treated as a single round 0). The
- * headline per-benchmark number is the median-of-medians delta; the suite headline is the geomean
- * of those deltas.
+ * visits. Results are paired by benchmark name and round index. A benchmark whose name contains
+ * {@code /} (e.g. {@code WSL/literalBool}, produced by {@code --expand-targets}) belongs to the
+ * group named by its prefix; groups are rolled up so the suite-level geomean counts each group once
+ * (WSL is one vote, not 285), while per-leaf deltas and flags remain available for attribution.
  *
- * <p>Per benchmark the tool flags REGRESSION (delta &ge; {@code --fail-pct}), IMPROVEMENT (delta
- * &le; -{@code --fail-pct}), NOISY (round spread or within-run CV &gt; {@code --noisy-pct}),
- * UNSTEADY (a trendRatio outside [0.9, 1.1]), and REJECTED (a quality.accepted == false). Across
- * files it reports MISMATCH when provenance diverges (different Rhino jar, canary drift, or gross
- * load difference) — note a Rhino jar mismatch is expected when deliberately comparing two builds.
- * Exit code is nonzero iff any benchmark is a REGRESSION, so the tool can serve as a merge gate.
+ * <p>The table shows one row per group by default (expanded groups annotated with their sub-test
+ * count, regression count, and worst sub-test); {@code --show-subtests} expands the leaf rows. The
+ * full per-leaf and per-group detail is always in {@code --json}.
+ *
+ * <p>Per leaf the tool flags REGRESSION (delta &ge; {@code --fail-pct}), IMPROVEMENT (delta &le;
+ * -{@code --fail-pct}), NOISY (round spread or within-run CV &gt; {@code --noisy-pct}), UNSTEADY
+ * (trendRatio outside [0.9, 1.1]), and REJECTED (quality.accepted == false). Across files it reports
+ * MISMATCH when provenance diverges. Exit code is nonzero iff any leaf is a REGRESSION, so the tool
+ * works as a merge gate ("no ≥4% loss anywhere").
  */
 @CommandLine.Command(
     name = "compare",
@@ -70,13 +73,18 @@ public class Compare implements Callable<Integer> {
       defaultValue = "3")
   private double noisyPct;
 
+  @CommandLine.Option(
+      names = "--show-subtests",
+      description = "Print per-sub-test rows for expanded groups in the table")
+  private boolean showSubtests;
+
   @CommandLine.Parameters(
       index = "0..*",
       paramLabel = "<baseline.json> <candidate.json>...",
       description = "Result files: baseline first, then one or more candidate visits")
   private List<String> files;
 
-  /** Per-benchmark comparison record (also the unit of the --json output). */
+  /** Per-leaf (per-benchmark or per-sub-test) comparison record. */
   public record BenchmarkDelta(
       String name,
       double baselineMedianOfMedians,
@@ -86,21 +94,40 @@ public class Compare implements Callable<Integer> {
       boolean roundSignAgreement,
       List<String> flags) {}
 
+  /** Roll-up of all leaves sharing a top-level group (e.g. all {@code WSL/*} sub-tests). */
+  public record GroupDelta(
+      String name,
+      boolean expanded,
+      int leafCount,
+      double baselineMedianOfGeomean,
+      double candidateMedianOfGeomean,
+      double geomeanDeltaPct,
+      int regressedCount,
+      int improvedCount,
+      String worstLeafName,
+      double worstLeafDeltaPct,
+      List<String> flags) {}
+
   /** Provenance divergence detected across the compared files. */
   public record Mismatch(List<String> reasons, String detail) {}
 
-  /** Suite-level rollup. */
+  /** Suite-level rollup. The geomean counts each group once. */
   public record SuiteSummary(
-      double geomeanRatio, double geomeanDeltaPct, int benchmarkCount, Map<String, Integer> flagCounts) {}
+      double geomeanRatio,
+      double geomeanDeltaPct,
+      int groupCount,
+      int leafCount,
+      Map<String, Integer> flagCounts) {}
 
   /** The full analysis emitted by {@code --json}. */
-  public record Analysis(SuiteSummary suite, Mismatch mismatch, List<BenchmarkDelta> benchmarks) {}
+  public record Analysis(
+      SuiteSummary suite, Mismatch mismatch, List<GroupDelta> groups, List<BenchmarkDelta> leaves) {}
 
   @Override
   public Integer call() throws IOException {
     if (files == null || files.size() < 2) {
       System.out.println(
-          "Usage: compare [--json out.json] [--fail-pct N] [--noisy-pct N]"
+          "Usage: compare [--json out.json] [--fail-pct N] [--noisy-pct N] [--show-subtests]"
               + " <baseline.json> <candidate.json> [...]");
       return 2;
     }
@@ -111,7 +138,7 @@ public class Compare implements Callable<Integer> {
     }
 
     Analysis analysis = analyze(parsed, failPct, noisyPct);
-    printTable(analysis);
+    printTable(analysis, showSubtests);
 
     if (jsonOutput != null) {
       var mapper = new ObjectMapper();
@@ -135,37 +162,117 @@ public class Compare implements Callable<Integer> {
       }
     }
 
-    var deltas = new ArrayList<BenchmarkDelta>();
-    var ratios = new ArrayList<Double>();
-    var flagCounts = new LinkedHashMap<String, Integer>();
-    for (var flag : ALL_FLAGS) {
-      flagCounts.put(flag, 0);
-    }
-
+    var leaves = new ArrayList<BenchmarkDelta>();
     for (var e : baseline.entrySet()) {
       var cand = candidate.get(e.getKey());
       if (cand == null || cand.isEmpty()) {
         continue; // Benchmark not present on the candidate side; nothing to compare.
       }
-      BenchmarkDelta d = analyzeDelta(e.getKey(), e.getValue(), cand, failPct, noisyPct);
-      deltas.add(d);
-      if (d.baselineMedianOfMedians() > 0 && d.candidateMedianOfMedians() > 0) {
-        ratios.add(d.candidateMedianOfMedians() / d.baselineMedianOfMedians());
+      leaves.add(analyzeDelta(e.getKey(), e.getValue(), cand, failPct, noisyPct));
+    }
+
+    var groups = rollUpGroups(leaves, failPct);
+
+    // Hierarchical suite geomean: one vote per group (a group's ratio is the geomean of its
+    // leaves' ratios), so an expanded WSL group counts once rather than 285 times.
+    var groupRatios = new ArrayList<Double>();
+    for (var g : groups) {
+      if (g.baselineMedianOfGeomean() > 0 && g.candidateMedianOfGeomean() > 0) {
+        groupRatios.add(g.candidateMedianOfGeomean() / g.baselineMedianOfGeomean());
       }
-      for (var flag : d.flags()) {
+    }
+    double geomeanRatio = groupRatios.isEmpty() ? 1.0 : Stats.geomean(groupRatios);
+    double geomeanDeltaPct = (geomeanRatio - 1.0) * 100.0;
+
+    var flagCounts = new LinkedHashMap<String, Integer>();
+    for (var flag : ALL_FLAGS) {
+      flagCounts.put(flag, 0);
+    }
+    for (var l : leaves) {
+      for (var flag : l.flags()) {
         flagCounts.merge(flag, 1, Integer::sum);
       }
     }
-
     Mismatch mismatch = detectMismatch(files);
     if (mismatch != null) {
       flagCounts.merge(MISMATCH, 1, Integer::sum);
     }
 
-    double geomeanRatio = ratios.isEmpty() ? 1.0 : Stats.geomean(ratios);
-    double geomeanDeltaPct = (geomeanRatio - 1.0) * 100.0;
-    var suite = new SuiteSummary(geomeanRatio, geomeanDeltaPct, deltas.size(), flagCounts);
-    return new Analysis(suite, mismatch, deltas);
+    var suite =
+        new SuiteSummary(geomeanRatio, geomeanDeltaPct, groups.size(), leaves.size(), flagCounts);
+    return new Analysis(suite, mismatch, groups, leaves);
+  }
+
+  /** Roll per-leaf deltas up into per-group deltas (geomean of leaf ratios; WSL is one vote). */
+  static List<GroupDelta> rollUpGroups(List<BenchmarkDelta> leaves, double failPct) {
+    var byGroup = new LinkedHashMap<String, List<BenchmarkDelta>>();
+    for (var l : leaves) {
+      byGroup.computeIfAbsent(groupOf(l.name()), k -> new ArrayList<>()).add(l);
+    }
+    var groups = new ArrayList<GroupDelta>();
+    for (var e : byGroup.entrySet()) {
+      var members = e.getValue();
+      boolean expanded = members.stream().anyMatch(m -> m.name().indexOf('/') >= 0);
+      var baseTimes = new ArrayList<Double>();
+      var candTimes = new ArrayList<Double>();
+      for (var m : members) {
+        if (m.baselineMedianOfMedians() > 0) {
+          baseTimes.add(m.baselineMedianOfMedians());
+        }
+        if (m.candidateMedianOfMedians() > 0) {
+          candTimes.add(m.candidateMedianOfMedians());
+        }
+      }
+      double baseGeo = baseTimes.isEmpty() ? 0 : Stats.geomean(baseTimes);
+      double candGeo = candTimes.isEmpty() ? 0 : Stats.geomean(candTimes);
+      double groupDeltaPct = baseGeo > 0 ? (candGeo / baseGeo - 1.0) * 100.0 : 0.0;
+      int regressed = 0;
+      int improved = 0;
+      BenchmarkDelta worst = null;
+      for (var m : members) {
+        if (m.flags().contains(REGRESSION)) {
+          regressed++;
+        }
+        if (m.flags().contains(IMPROVEMENT)) {
+          improved++;
+        }
+        if (worst == null || m.deltaPct() > worst.deltaPct()) {
+          worst = m;
+        }
+      }
+      var gflags = new ArrayList<String>();
+      if (groupDeltaPct >= failPct) {
+        gflags.add(REGRESSION);
+      } else if (groupDeltaPct <= -failPct) {
+        gflags.add(IMPROVEMENT);
+      }
+      groups.add(
+          new GroupDelta(
+              e.getKey(),
+              expanded,
+              members.size(),
+              baseGeo,
+              candGeo,
+              groupDeltaPct,
+              regressed,
+              improved,
+              worst == null ? null : worst.name(),
+              worst == null ? 0 : worst.deltaPct(),
+              gflags));
+    }
+    return groups;
+  }
+
+  /** The top-level group of a name: the part before {@code /}, or the name itself. */
+  static String groupOf(String name) {
+    int ix = name.indexOf('/');
+    return ix < 0 ? name : name.substring(0, ix);
+  }
+
+  /** The sub-test part of a name (after the last {@code /}), or the name itself. */
+  static String subName(String name) {
+    int ix = name.lastIndexOf('/');
+    return ix < 0 ? name : name.substring(ix + 1);
   }
 
   static BenchmarkDelta analyzeDelta(
@@ -180,7 +287,6 @@ public class Compare implements Callable<Integer> {
     double candMoM = Stats.medianOfMedians(candidateMedians);
     double deltaPct = baseMoM > 0 ? (candMoM - baseMoM) / baseMoM * 100.0 : 0.0;
 
-    // Pair by round index for per-round deltas and the sign-agreement test.
     var baseByRound = groupByRound(baselineEntries);
     var candByRound = groupByRound(candidateEntries);
     var roundDeltaPcts = new ArrayList<Double>();
@@ -217,8 +323,7 @@ public class Compare implements Callable<Integer> {
       flags.add(REJECTED);
     }
 
-    return new BenchmarkDelta(
-        name, baseMoM, candMoM, deltaPct, roundDeltaPcts, signAgreement, flags);
+    return new BenchmarkDelta(name, baseMoM, candMoM, deltaPct, roundDeltaPcts, signAgreement, flags);
   }
 
   private static Map<String, List<BenchmarkDriver.Result>> indexBy(BenchmarkDriver.Results r) {
@@ -345,14 +450,12 @@ public class Compare implements Callable<Integer> {
         detail.append(String.format("canary driftRatio range [%.3f, %.3f]. ", min, max));
       }
     }
-    // Load average is point-in-time and noisy; only flag a gross (>2x) divergence between files.
     if (loads.size() > 1) {
       double min = loads.stream().mapToDouble(Double::doubleValue).min().orElse(0);
       double max = loads.stream().mapToDouble(Double::doubleValue).max().orElse(0);
       if (min > 0 && max / min > 2.0) {
         reasons.add("load");
-        detail.append(
-            String.format("load-average differs >2x across files [%.2f..%.2f]. ", min, max));
+        detail.append(String.format("load-average differs >2x across files [%.2f..%.2f]. ", min, max));
       }
     }
     if (reasons.isEmpty()) {
@@ -361,7 +464,6 @@ public class Compare implements Callable<Integer> {
     return new Mismatch(reasons, detail.toString().trim());
   }
 
-  /** A single representative 1-minute load value for a file (max of the before/after readings). */
   private static Double representativeLoad(Meta.Cpu cpu) {
     Double before = cpu.loadAvgBefore() != null ? cpu.loadAvgBefore().m1() : null;
     Double after = cpu.loadAvgAfter() != null ? cpu.loadAvgAfter().m1() : null;
@@ -377,28 +479,61 @@ public class Compare implements Callable<Integer> {
     return Math.max(before, after);
   }
 
-  private static void printTable(Analysis analysis) {
-    var deltas = new ArrayList<>(analysis.benchmarks());
-    deltas.sort(Comparator.comparingDouble(BenchmarkDelta::deltaPct).reversed());
+  private static void printTable(Analysis analysis, boolean showSubtests) {
+    var groups = new ArrayList<>(analysis.groups());
+    groups.sort(Comparator.comparingDouble(GroupDelta::geomeanDeltaPct).reversed());
     System.out.printf(
-        "%-28s %14s %14s %9s  %s%n", "Benchmark", "Baseline", "Candidate", "Delta%", "Flags");
-    for (var d : deltas) {
+        "%-28s %13s %13s %9s  %s%n", "Benchmark/Group", "Baseline", "Candidate", "Delta%", "Flags/Notes");
+    for (var g : groups) {
+      String note;
+      if (g.expanded()) {
+        note =
+            String.format(
+                "[%d tests | %d regressed | worst: %s %+.1f%%]",
+                g.leafCount(),
+                g.regressedCount(),
+                subName(g.worstLeafName()),
+                g.worstLeafDeltaPct());
+        if (!g.flags().isEmpty()) {
+          note = String.join(",", g.flags()) + " " + note;
+        }
+      } else {
+        note = String.join(",", g.flags());
+      }
       System.out.printf(
-          "%-28s %14s %14s %+8.2f%%  %s%n",
-          d.name(),
-          Utils.formatNanos((long) d.baselineMedianOfMedians()),
-          Utils.formatNanos((long) d.candidateMedianOfMedians()),
-          d.deltaPct(),
-          String.join(",", d.flags()));
+          "%-28s %13s %13s %+8.2f%%  %s%n",
+          g.name(),
+          g.baselineMedianOfGeomean() > 0 ? Utils.formatNanos((long) g.baselineMedianOfGeomean()) : "-",
+          g.candidateMedianOfGeomean() > 0 ? Utils.formatNanos((long) g.candidateMedianOfGeomean()) : "-",
+          g.geomeanDeltaPct(),
+          note);
+      if (showSubtests && g.expanded()) {
+        var subs = new ArrayList<BenchmarkDelta>();
+        for (var l : analysis.leaves()) {
+          if (groupOf(l.name()).equals(g.name())) {
+            subs.add(l);
+          }
+        }
+        subs.sort(Comparator.comparingDouble(BenchmarkDelta::deltaPct).reversed());
+        for (var s : subs) {
+          System.out.printf(
+              "    %-24s %13s %13s %+8.2f%%  %s%n",
+              subName(s.name()),
+              Utils.formatNanos((long) s.baselineMedianOfMedians()),
+              Utils.formatNanos((long) s.candidateMedianOfMedians()),
+              s.deltaPct(),
+              String.join(",", s.flags()));
+        }
+      }
     }
     System.out.println();
     var suite = analysis.suite();
     System.out.printf(
-        "Suite geomean delta: %+.2f%%  (%d benchmarks)%n",
-        suite.geomeanDeltaPct(), suite.benchmarkCount());
+        "Suite geomean delta: %+.2f%%  (%d groups, %d leaves)%n",
+        suite.geomeanDeltaPct(), suite.groupCount(), suite.leafCount());
     var counts = suite.flagCounts();
     System.out.printf(
-        "REGRESSION=%d IMPROVEMENT=%d NOISY=%d UNSTEADY=%d REJECTED=%d MISMATCH=%d%n",
+        "leaf flags: REGRESSION=%d IMPROVEMENT=%d NOISY=%d UNSTEADY=%d REJECTED=%d MISMATCH=%d%n",
         counts.getOrDefault(REGRESSION, 0),
         counts.getOrDefault(IMPROVEMENT, 0),
         counts.getOrDefault(NOISY, 0),
@@ -407,8 +542,7 @@ public class Compare implements Callable<Integer> {
         counts.getOrDefault(MISMATCH, 0));
     if (analysis.mismatch() != null) {
       var m = analysis.mismatch();
-      System.out.println(
-          "MISMATCH: " + String.join(", ", m.reasons()) + " — " + m.detail());
+      System.out.println("MISMATCH: " + String.join(", ", m.reasons()) + " — " + m.detail());
     }
   }
 

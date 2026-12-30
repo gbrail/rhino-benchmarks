@@ -96,8 +96,8 @@ class SchemaV2Test {
     driver.loadFile("simple-hash-map", "./simple/hash-map.js");
     var cfg =
         new BenchmarkDriver.MeasurementConfig(
-            Duration.ZERO, Duration.ofSeconds(1), Duration.ofSeconds(1), 2,
-            Duration.ofSeconds(4), 2);
+            Duration.ZERO, Duration.ofSeconds(1), Duration.ofSeconds(1), 2, 4, 2, false,
+            Duration.ofSeconds(1));
     driver.runOne("simple-hash-map", cfg);
 
     var results = driver.results();

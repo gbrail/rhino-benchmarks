@@ -298,6 +298,9 @@ public class StandardBenchmarks {
             "./WSL/WTypeError.js",
             "./WSL/WhileLoop.js",
             "./WSL/WrapChecker.js",
-            "./WSL/Test.js"));
+            "./WSL/Test.js",
+            // rhino-benchmarks-owned hook (loaded last): defines Benchmark.prototype.targets
+            // so --expand-targets can measure each WSL test individually.
+            "./wsl-targets.js"));
   }
 }

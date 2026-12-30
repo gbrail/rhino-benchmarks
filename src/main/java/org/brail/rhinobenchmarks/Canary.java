@@ -15,12 +15,14 @@ public final class Canary {
   private static final int PROBE_ITERATIONS = 50_000;
 
   /**
-   * Warmup executed before calibrating so that the probe and every subsequent measurement run the
-   * same JIT-compiled code. Without this the probe runs interpreted (~10x slower per iteration) and
-   * calibration badly overestimates the iteration count.
+   * Wall-clock budget for warmup before calibrating. The workload is run repeatedly until the
+   * budget is exhausted so the probe and every subsequent measurement observe fully JIT-compiled
+   * code with a stable per-iteration cost. A fixed small number of warmup calls is not enough: the
+   * canary keeps speeding up between calibration, the start measurement, and the end measurement
+   * (which corrupts {@code driftRatio} into a false "machine changed" signal), and calibration
+   * underestimates the iteration count.
    */
-  private static final int WARMUP_CALLS = 10;
-  private static final int WARMUP_ITERATIONS = 50_000;
+  private static final long WARMUP_BUDGET_NS = 400_000_000L;
 
   /** Sink that prevents the workload from being eliminated as dead code. */
   private static volatile double blackhole;
@@ -46,10 +48,13 @@ public final class Canary {
   }
 
   private static int calibrate() {
-    // Warm up so calibration and all measurements observe the same compiled-code speed.
-    for (int i = 0; i < WARMUP_CALLS; i++) {
-      run(WARMUP_ITERATIONS);
-    }
+    // Warm up hard (time-budgeted) so the workload is fully compiled and its speed stable before
+    // probing. Otherwise the canary keeps getting faster afterward and driftRatio measures the
+    // canary's own JIT warmup rather than the machine.
+    long warmupEnd = System.nanoTime() + WARMUP_BUDGET_NS;
+    do {
+      run(PROBE_ITERATIONS);
+    } while (System.nanoTime() < warmupEnd);
     long elapsed = measureRaw(PROBE_ITERATIONS);
     if (elapsed <= 0) {
       return PROBE_ITERATIONS;

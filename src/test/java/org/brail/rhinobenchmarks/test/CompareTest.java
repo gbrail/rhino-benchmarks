@@ -58,7 +58,7 @@ class CompareTest {
   void pairsByNameAndRound() {
     var base = results("b", null, result("x", 100, 0, CLEAN), result("x", 100, 1, CLEAN));
     var cand = results("c", null, result("x", 110, 0, CLEAN), result("x", 110, 1, CLEAN));
-    var d = Compare.analyze(List.of(base, cand), 4, 3).benchmarks().get(0);
+    var d = Compare.analyze(List.of(base, cand), 4, 3).leaves().get(0);
     assertEquals("x", d.name());
     assertEquals(10.0, d.deltaPct(), 1e-6);
     assertEquals(2, d.roundDeltaPcts().size());
@@ -72,7 +72,7 @@ class CompareTest {
     var base = results("b", null, result("x", 100, 0, CLEAN), result("x", 100, 1, CLEAN));
     var cand =
         results("c", null, result("x", 90, 0, CLEAN), result("x", 110, 1, CLEAN)); // -10%, +10%
-    var d = Compare.analyze(List.of(base, cand), 4, 3).benchmarks().get(0);
+    var d = Compare.analyze(List.of(base, cand), 4, 3).leaves().get(0);
     assertFalse(d.roundSignAgreement());
   }
 
@@ -80,7 +80,7 @@ class CompareTest {
   void regressionFlag() {
     var base = results("b", null, result("x", 100, 0, CLEAN));
     var cand = results("c", null, result("x", 110, 0, CLEAN)); // +10%
-    var d = Compare.analyze(List.of(base, cand), 4, 3).benchmarks().get(0);
+    var d = Compare.analyze(List.of(base, cand), 4, 3).leaves().get(0);
     assertTrue(d.flags().contains(Compare.REGRESSION));
     assertFalse(d.flags().contains(Compare.IMPROVEMENT));
   }
@@ -89,7 +89,7 @@ class CompareTest {
   void improvementFlag() {
     var base = results("b", null, result("x", 100, 0, CLEAN));
     var cand = results("c", null, result("x", 90, 0, CLEAN)); // -10%
-    var d = Compare.analyze(List.of(base, cand), 4, 3).benchmarks().get(0);
+    var d = Compare.analyze(List.of(base, cand), 4, 3).leaves().get(0);
     assertTrue(d.flags().contains(Compare.IMPROVEMENT));
     assertFalse(d.flags().contains(Compare.REGRESSION));
   }
@@ -99,7 +99,7 @@ class CompareTest {
     var noisy = quality(0.05, true, null, 1.0); // CV 5% > noisyPct 3%
     var base = results("b", null, result("x", 100, 0, CLEAN));
     var cand = results("c", null, result("x", 101, 0, noisy));
-    var d = Compare.analyze(List.of(base, cand), 4, 3).benchmarks().get(0);
+    var d = Compare.analyze(List.of(base, cand), 4, 3).leaves().get(0);
     assertTrue(d.flags().contains(Compare.NOISY));
   }
 
@@ -108,7 +108,7 @@ class CompareTest {
     var unsteady = quality(0.02, true, null, 1.5); // trend outside [0.9, 1.1]
     var base = results("b", null, result("x", 100, 0, CLEAN));
     var cand = results("c", null, result("x", 101, 0, unsteady));
-    var d = Compare.analyze(List.of(base, cand), 4, 3).benchmarks().get(0);
+    var d = Compare.analyze(List.of(base, cand), 4, 3).leaves().get(0);
     assertTrue(d.flags().contains(Compare.UNSTEADY));
   }
 
@@ -117,7 +117,7 @@ class CompareTest {
     var rejected = quality(0.02, false, "too-few-iters", 1.0);
     var base = results("b", null, result("x", 100, 0, CLEAN));
     var cand = results("c", null, result("x", 101, 0, rejected));
-    var d = Compare.analyze(List.of(base, cand), 4, 3).benchmarks().get(0);
+    var d = Compare.analyze(List.of(base, cand), 4, 3).leaves().get(0);
     assertTrue(d.flags().contains(Compare.REJECTED));
   }
 
@@ -154,7 +154,7 @@ class CompareTest {
     var base = new BenchmarkDriver.Results(0, "b", null, List.of(v1Result("x", 100)));
     var cand = new BenchmarkDriver.Results(0, "c", null, List.of(v1Result("x", 110)));
     var analysis = Compare.analyze(List.of(base, cand), 4, 3);
-    var d = analysis.benchmarks().get(0);
+    var d = analysis.leaves().get(0);
     assertTrue(d.flags().contains(Compare.REGRESSION)); // +10% still detected
     assertFalse(d.flags().contains(Compare.NOISY));
     assertFalse(d.flags().contains(Compare.UNSTEADY));
@@ -168,7 +168,7 @@ class CompareTest {
     var cand = results("c", null, result("x", 110, 0, CLEAN), result("y", 90, 0, CLEAN));
     // ratios 1.1 and 0.9 -> geomean sqrt(0.99)
     var analysis = Compare.analyze(List.of(base, cand), 1000, 1000);
-    assertEquals(2, analysis.suite().benchmarkCount());
+    assertEquals(2, analysis.suite().leafCount());
     double expected = (Math.sqrt(1.1 * 0.9) - 1.0) * 100.0;
     assertEquals(expected, analysis.suite().geomeanDeltaPct(), 1e-6);
   }
@@ -179,6 +179,52 @@ class CompareTest {
         results("b", null, result("x", 100, 0, CLEAN), result("only-base", 100, 0, CLEAN));
     var cand = results("c", null, result("x", 110, 0, CLEAN));
     var analysis = Compare.analyze(List.of(base, cand), 4, 3);
-    assertEquals(1, analysis.suite().benchmarkCount());
+    assertEquals(1, analysis.suite().leafCount());
+  }
+
+  @Test
+  void groupRollupTreatsExpandedGroupAsOneVote() {
+    // WSL/a +10%, WSL/b -10% => the WSL group is one vote with geomean ratio sqrt(1.1*0.9).
+    var base =
+        results("b", null, result("WSL/a", 100, 0, CLEAN), result("WSL/b", 100, 0, CLEAN));
+    var cand = results("c", null, result("WSL/a", 110, 0, CLEAN), result("WSL/b", 90, 0, CLEAN));
+    var analysis = Compare.analyze(List.of(base, cand), 1000, 1000);
+    assertEquals(1, analysis.suite().groupCount());
+    assertEquals(2, analysis.suite().leafCount());
+    var g = analysis.groups().get(0);
+    assertEquals("WSL", g.name());
+    assertTrue(g.expanded());
+    assertEquals(2, g.leafCount());
+    double expected = (Math.sqrt(1.1 * 0.9) - 1.0) * 100.0;
+    assertEquals(expected, g.geomeanDeltaPct(), 1e-6);
+    assertEquals(expected, analysis.suite().geomeanDeltaPct(), 1e-6);
+    assertEquals(2, analysis.leaves().size());
+  }
+
+  @Test
+  void groupRegressionAndWorstLeaf() {
+    var base =
+        results("b", null, result("WSL/a", 100, 0, CLEAN), result("WSL/b", 100, 0, CLEAN));
+    // WSL/a +20% (regression), WSL/b +2% (fine).
+    var cand = results("c", null, result("WSL/a", 120, 0, CLEAN), result("WSL/b", 102, 0, CLEAN));
+    var analysis = Compare.analyze(List.of(base, cand), 4, 3);
+    var g = analysis.groups().get(0);
+    assertTrue(g.flags().contains(Compare.REGRESSION)); // group geomean ~+10.6% >= 4%
+    assertEquals(1, g.regressedCount());
+    assertEquals("WSL/a", g.worstLeafName());
+    assertEquals(20.0, g.worstLeafDeltaPct(), 1e-6);
+    assertTrue(analysis.suite().flagCounts().get(Compare.REGRESSION) >= 1);
+  }
+
+  @Test
+  void normalBenchmarksAreSingleLeafGroups() {
+    var base = results("b", null, result("octane-box2d", 100, 0, CLEAN));
+    var cand = results("c", null, result("octane-box2d", 110, 0, CLEAN));
+    var analysis = Compare.analyze(List.of(base, cand), 4, 3);
+    assertEquals(1, analysis.suite().groupCount());
+    var g = analysis.groups().get(0);
+    assertEquals("octane-box2d", g.name());
+    assertFalse(g.expanded());
+    assertEquals(10.0, g.geomeanDeltaPct(), 1e-6);
   }
 }

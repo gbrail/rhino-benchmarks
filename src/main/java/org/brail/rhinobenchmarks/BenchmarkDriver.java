@@ -20,16 +20,19 @@ public class BenchmarkDriver {
 
   /**
    * The full measurement protocol for one invocation: how long to warm up, how long each timed
-   * window is, the minimum-iteration gate, the maximum length of an extended window, and how many
-   * independent rounds (fresh warmup + window each) to run per benchmark.
+   * window is, the minimum-iteration gate, the extended-window multiplier, how many independent
+   * rounds (fresh warmup + window each) to run per benchmark, whether to expand multi-target
+   * benchmarks into per-target results, and the per-target window length used when expanding.
    */
   public record MeasurementConfig(
       Duration warmupMin,
       Duration warmupMax,
       Duration windowDuration,
       int minIters,
-      Duration maxWindow,
-      int rounds) {}
+      int maxWindowMult,
+      int rounds,
+      boolean expandTargets,
+      Duration targetWindow) {}
 
   /**
    * Load a single JavaScript source file. It will be run in its own isolated scope and with its own
@@ -97,16 +100,16 @@ public class BenchmarkDriver {
   private void runBenchmark(String name, BenchmarkRunner runner, MeasurementConfig cfg)
       throws BenchmarkException, IOException {
     System.out.println(name + "...");
-    for (int round = 0; round < cfg.rounds(); round++) {
-      var m =
-          runner.run(
-              cfg.warmupMin(),
-              cfg.warmupMax(),
-              cfg.windowDuration(),
-              cfg.minIters(),
-              cfg.maxWindow());
-      var result = makeResult(name, round, m.times(), m.quality());
-      result.print();
+    for (var nm : runner.run(cfg)) {
+      boolean isSubtest = nm.targetName() != null;
+      String resultName = isSubtest ? name + "/" + nm.targetName() : name;
+      var m = nm.measurement();
+      var result = makeResult(resultName, nm.round(), m.times(), m.quality());
+      // Sub-test detail blocks would flood stdout (hundreds per expanded group); the collapsed
+      // group summary in summarizeResults plus the JSON carry that detail instead.
+      if (!isSubtest) {
+        result.print();
+      }
       allResults.add(result);
     }
   }
@@ -124,38 +127,95 @@ public class BenchmarkDriver {
   }
 
   /**
-   * Print a compact summary: one line per benchmark round, plus a median-of-medians line for
-   * benchmarks that ran more than one round. Rejected results are flagged inline.
+   * Print a compact summary. Normal benchmarks get one line per round plus a median-of-medians line
+   * when they ran multiple rounds. A benchmark expanded into sub-tests (names containing {@code /},
+   * e.g. {@code WSL/...}) collapses to a single group line instead of flooding stdout with hundreds
+   * of entries; the per-sub-test detail lives in the JSON.
    */
   public void summarizeResults(PrintStream out) {
-    var byName = new TreeMap<String, List<Result>>();
+    var byGroup = new TreeMap<String, List<Result>>();
     for (var r : allResults) {
-      byName.computeIfAbsent(r.name(), k -> new ArrayList<>()).add(r);
+      byGroup.computeIfAbsent(groupOf(r.name()), k -> new ArrayList<>()).add(r);
     }
-    for (var e : byName.entrySet()) {
-      var rounds = e.getValue();
-      rounds.sort(Comparator.comparingInt(Result::round));
-      boolean multi = rounds.size() > 1;
-      for (var r : rounds) {
-        String suffix =
-            (r.quality() != null && !r.quality().accepted())
-                ? "  [REJECTED: " + r.quality().rejectReason() + "]"
-                : "";
-        out.printf(
-            "%s%s:\t%s\tscore: %.2f%s\n",
-            r.name(),
-            multi ? "[r" + r.round() + "]" : "",
-            Utils.formatNanos(r.average()),
-            score(r.average()),
-            suffix);
+    for (var e : byGroup.entrySet()) {
+      var results = e.getValue();
+      if (isExpanded(results)) {
+        out.println(groupSummaryLine(e.getKey(), results));
+      } else {
+        printBenchmarkSummary(out, e.getKey(), results);
       }
-      if (multi) {
-        var medians = rounds.stream().map(Result::median).toList();
-        double mom = Stats.medianOfMedians(medians);
-        out.printf(
-            "%s[median-of-medians]:\t%s\tscore: %.2f\n",
-            e.getKey(), Utils.formatNanos((long) mom), score((long) mom));
+    }
+  }
+
+  /** The top-level group of a result name: the part before {@code /}, or the name itself. */
+  private static String groupOf(String name) {
+    int ix = name.indexOf('/');
+    return ix < 0 ? name : name.substring(0, ix);
+  }
+
+  /** The sub-test part of a name (after the last {@code /}), or the name itself. */
+  private static String subName(String name) {
+    int ix = name.lastIndexOf('/');
+    return ix < 0 ? name : name.substring(ix + 1);
+  }
+
+  private static boolean isExpanded(List<Result> results) {
+    for (var r : results) {
+      if (r.name().indexOf('/') >= 0) {
+        return true;
       }
+    }
+    return false;
+  }
+
+  /** One digestible line summarizing an expanded group of sub-tests. */
+  private static String groupSummaryLine(String group, List<Result> results) {
+    int rejected = 0;
+    var scores = new ArrayList<Double>();
+    Result slowest = null;
+    for (var r : results) {
+      if (r.quality() != null && !r.quality().accepted()) {
+        rejected++;
+      }
+      if (r.averageScore() > 0) {
+        scores.add(r.averageScore());
+      }
+      if (slowest == null || r.average() > slowest.average()) {
+        slowest = r;
+      }
+    }
+    double geomeanScore = scores.isEmpty() ? 0 : Stats.geomean(scores);
+    var sb = new StringBuilder();
+    sb.append(String.format("%s: %d tests, %d rejected, geomean score %.2f", group, results.size(), rejected, geomeanScore));
+    if (slowest != null) {
+      sb.append(String.format(", slowest: %s (%s)", subName(slowest.name()), Utils.formatNanos(slowest.average())));
+    }
+    return sb.toString();
+  }
+
+  private static void printBenchmarkSummary(PrintStream out, String group, List<Result> results) {
+    var rounds = new ArrayList<>(results);
+    rounds.sort(Comparator.comparingInt(Result::round));
+    boolean multi = rounds.size() > 1;
+    for (var r : rounds) {
+      String suffix =
+          (r.quality() != null && !r.quality().accepted())
+              ? "  [REJECTED: " + r.quality().rejectReason() + "]"
+              : "";
+      out.printf(
+          "%s%s:\t%s\tscore: %.2f%s\n",
+          r.name(),
+          multi ? "[r" + r.round() + "]" : "",
+          Utils.formatNanos(r.average()),
+          score(r.average()),
+          suffix);
+    }
+    if (multi) {
+      var medians = rounds.stream().map(Result::median).toList();
+      double mom = Stats.medianOfMedians(medians);
+      out.printf(
+          "%s[median-of-medians]:\t%s\tscore: %.2f\n",
+          group, Utils.formatNanos((long) mom), score((long) mom));
     }
   }
 
