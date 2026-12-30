@@ -19,8 +19,8 @@ public class Performance extends ScriptableObject {
 
   public static void init(Context cx, VarScope scope) {
     var cons = new LambdaConstructor(scope, "performance", 0, Performance::constructor);
-    cons.definePrototypeProperty(
-        cx, "timeOrigin", Performance::timeOrigin, Performance::setTimeOrigin);
+    cons.definePrototypeAccessor(
+        cx, "timeOrigin", Performance::timeOrigin, Performance::setTimeOrigin, ScriptableObject.DONTENUM);
     cons.definePrototypeMethod(scope, "now", 0, Performance::now);
     cons.definePrototypeMethod(scope, "mark", 1, Performance::mark);
     cons.definePrototypeMethod(scope, "clearMarks", 0, Performance::clearMarks);
@@ -45,15 +45,17 @@ public class Performance extends ScriptableObject {
     return new Performance();
   }
 
-  private static Object timeOrigin(Scriptable thisObj) {
+  private static Object timeOrigin(Context cx, VarScope s, Object thisObj, Object[] args) {
     var self = LambdaConstructor.convertThisObject(thisObj, Performance.class);
     return timestampToDouble(self.timeOrigin);
   }
 
-  private static void setTimeOrigin(Scriptable thisObj, Object value) {
+  private static Object setTimeOrigin(Context cx, VarScope s, Object thisObj, Object[] args) {
+    assert args != null && args.length > 0;
     var self = LambdaConstructor.convertThisObject(thisObj, Performance.class);
-    double d = ScriptRuntime.toNumber(value);
+    double d = ScriptRuntime.toNumber(args[0]);
     self.timeOrigin = doubleToTimestamp(d);
+    return Undefined.instance;
   }
 
   private static Object now(Context cx, VarScope scope, Object thisObj, Object[] args) {
